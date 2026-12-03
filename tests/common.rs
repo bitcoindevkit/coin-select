@@ -254,6 +254,7 @@ impl StrategyParams {
             long_term_feerate: self.long_term_feerate(),
             dust_relay_feerate: self.dust_relay_feerate(),
             drain_weights: self.drain_weights(),
+            min_change_value: self.drain_dust,
         }
     }
 }

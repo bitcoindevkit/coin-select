@@ -263,6 +263,7 @@ fn does_not_create_change_below_spend_cost() {
         long_term_feerate: FeeRate::from_sat_per_vb(1.0),
         dust_relay_feerate: FeeRate::from_sat_per_vb(1.0),
         drain_weights,
+        min_change_value: 0,
     };
 
     let (score, _) = common::bnb_search(&mut cs, metric, 10).expect("finds solution");
@@ -331,6 +332,7 @@ fn zero_fee_tx() {
         long_term_feerate,
         dust_relay_feerate: FeeRate::from_sat_per_vb(1.0),
         drain_weights,
+        min_change_value: 0,
     };
     let (_score, _rounds) = common::bnb_search(&mut cs, metric, 1000).expect("must find solution");
 }
@@ -350,6 +352,7 @@ fn err_metric() -> LowestFee {
         long_term_feerate: FeeRate::from_sat_per_vb(1.0),
         dust_relay_feerate: FeeRate::from_sat_per_vb(1.0),
         drain_weights: DrainWeights::TR_KEYSPEND,
+        min_change_value: 0,
     }
 }
 
@@ -444,6 +447,7 @@ fn identical_candidates_are_excluded_together_when_interleaved() {
         long_term_feerate: FeeRate::from_sat_per_vb(10.0),
         dust_relay_feerate: FeeRate::from_sat_per_vb(1.0),
         drain_weights: DrainWeights::TR_KEYSPEND,
+        min_change_value: 0,
     };
     let rounds = CoinSelector::new(&candidates, target)
         .bnb_solutions(metric)
@@ -470,6 +474,7 @@ fn bound_does_not_panic_on_f32_rounding() {
         long_term_feerate: FeeRate::ZERO,
         dust_relay_feerate: FeeRate::ZERO,
         drain_weights: DrainWeights::TR_KEYSPEND,
+        min_change_value: 0,
     };
     let cs = CoinSelector::new(&candidates, target);
     let bound = metric.bound(&cs).expect("target is reachable");
@@ -501,6 +506,7 @@ fn bound_is_admissible_at_large_values() {
         long_term_feerate: FeeRate::from_sat_per_vb(10.0),
         dust_relay_feerate: FeeRate::ZERO,
         drain_weights: DrainWeights::TR_KEYSPEND,
+        min_change_value: 0,
     };
     let mut cs = CoinSelector::new(&candidates, target);
     cs.select(0);
@@ -532,6 +538,7 @@ fn score_tells_apart_fees_above_2_pow_24() {
         long_term_feerate: FeeRate::ZERO,
         dust_relay_feerate: FeeRate::from_sat_per_vb(1.0),
         drain_weights: DrainWeights::TR_KEYSPEND,
+        min_change_value: 0,
     };
     let candidates = [
         Candidate::new_tr_keyspend(1_000 + fee),
@@ -542,4 +549,48 @@ fn score_tells_apart_fees_above_2_pow_24() {
     let mut dear = CoinSelector::new(&candidates, target);
     dear.select(1);
     assert!(metric.score(&cheap) < metric.score(&dear));
+}
+
+/// Change below `min_change_value` goes to fee, so branch and bound must not pick a selection for
+/// its change when another selection keeps change at or above the minimum.
+#[test]
+fn does_not_create_change_below_min_change_value() {
+    let target = Target {
+        fee: TargetFee::from_feerate(FeeRate::from_sat_per_vb(2.0)),
+        outputs: TargetOutputs::fund_outputs([(172, 10_000)]),
+        max_weight: None,
+    };
+    let candidates = vec![
+        // Light: leaves about 20,000 sats of change.
+        Candidate {
+            value: 31_000,
+            weight: 230,
+            input_count: 1,
+        },
+        // Heavy: leaves change far above the minimum.
+        Candidate {
+            value: 1_000_000,
+            weight: 600,
+            input_count: 1,
+        },
+    ];
+    let metric = |min_change_value| LowestFee {
+        long_term_feerate: FeeRate::from_sat_per_vb(1.0),
+        dust_relay_feerate: FeeRate::from_sat_per_vb(3.0),
+        drain_weights: DrainWeights::TR_KEYSPEND,
+        min_change_value,
+    };
+
+    // With no minimum, the light candidate with change is cheapest.
+    let mut cs = CoinSelector::new(&candidates, target);
+    common::bnb_search(&mut cs, metric(0), 100).expect("finds solution");
+    assert!(cs.is_selected(0) && !cs.is_selected(1));
+
+    // With a 50,000 sat minimum, the light candidate's change would go to fee, so the heavy
+    // candidate wins and keeps its change.
+    let mut metric = metric(50_000);
+    let mut cs = CoinSelector::new(&candidates, target);
+    common::bnb_search(&mut cs, metric, 100).expect("finds solution");
+    assert!(cs.is_selected(1) && !cs.is_selected(0));
+    assert!(metric.drain(&cs).is_some(), "change must be kept");
 }

@@ -13,8 +13,8 @@ use crate::{float::Ordf64, BnbMetric, CoinSelector, Drain, DrainWeights, FeeRate
 ///
 /// Unlike other metrics, `LowestFee` decides for itself whether a selection should have a change
 /// output: change is added whenever doing so lowers the long-term fee (i.e. the recovered excess
-/// outweighs the future cost of spending the change) and the resulting change value is above the
-/// dust threshold implied by `dust_relay_feerate`.
+/// outweighs the future cost of spending the change), the resulting change value is above the
+/// dust threshold implied by `dust_relay_feerate`, and it is at least `min_change_value`.
 #[derive(Clone, Copy)]
 pub struct LowestFee {
     /// The estimated feerate needed to spend our change output later.
@@ -23,6 +23,9 @@ pub struct LowestFee {
     pub dust_relay_feerate: FeeRate,
     /// The weights of the change output that would be added.
     pub drain_weights: DrainWeights,
+    /// Change below this value is not created, and the excess goes to fee instead.
+    /// Use 0 for no minimum beyond the dust threshold.
+    pub min_change_value: u64,
 }
 
 impl LowestFee {
@@ -47,6 +50,11 @@ impl LowestFee {
         // ...and only if the change output would not be dust.
         let dust_threshold = self.drain_weights.dust_threshold(self.dust_relay_feerate);
         if excess_with_drain_weight < dust_threshold as i64 {
+            return None;
+        }
+
+        // ...and only if it is at least the caller's minimum.
+        if excess_with_drain_weight < self.min_change_value as i64 {
             return None;
         }
 

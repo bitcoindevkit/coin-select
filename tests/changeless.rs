@@ -73,6 +73,7 @@ proptest! {
                 long_term_feerate: feerate,
                 dust_relay_feerate: FeeRate::from_sat_per_vb(1.0),
                 drain_weights,
+                min_change_value: 0,
             })
         };
 
