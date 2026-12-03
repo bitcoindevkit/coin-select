@@ -141,6 +141,7 @@ let mut metric = LowestFee {
     long_term_feerate, // used to calculate the cost of spending the change output in the future
     dust_relay_feerate,
     drain_weights,
+    min_change_value: 0,
 };
 
 // We run the branch and bound algorithm with a max round limit of 100,000.
