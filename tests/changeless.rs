@@ -102,3 +102,64 @@ proptest! {
         dbg!(start.elapsed());
     }
 }
+
+/// `Changeless` prunes a branch once even its lowest-excess selection keeps change. With a cap,
+/// adding an input can push that change over `max_weight`. If `LowestFee` then dropped the change
+/// and scored the selection, `Changeless` would accept it, and the pruned branch would hide a
+/// solution that exhaustive search finds.
+#[test]
+fn bnb_agrees_with_exhaustive_search_when_cap_drops_change() {
+    use bdk_coin_select::BnbMetric;
+
+    let candidates = [
+        Candidate::new_tr_keyspend(10_000),
+        // Worth spending, but heavy enough that its change no longer fits the cap.
+        Candidate {
+            value: 5_000,
+            weight: 2_000,
+            input_count: 1,
+        },
+    ];
+    let uncapped = Target {
+        fee: TargetFee::from_feerate(FeeRate::from_sat_per_vb(1.0)),
+        outputs: TargetOutputs::fund_outputs([(172, 8_000)]),
+        max_weight: None,
+    };
+    let mut lowest_fee = LowestFee {
+        long_term_feerate: FeeRate::from_sat_per_vb(1.0),
+        dust_relay_feerate: FeeRate::from_sat_per_vb(1.0),
+        drain_weights: DrainWeights::TR_KEYSPEND,
+        min_change_value: 0,
+    };
+
+    let mut both = CoinSelector::new(&candidates, uncapped);
+    both.select_all();
+    let capped = Target {
+        max_weight: Some(both.weight(DrainWeights::NONE)),
+        ..uncapped
+    };
+    let mut first = CoinSelector::new(&candidates, capped);
+    first.select(0);
+    assert!(
+        lowest_fee.drain(&first).is_some(),
+        "first alone keeps change"
+    );
+    assert!(
+        lowest_fee.drain(&both).is_some(),
+        "both keep change without a cap"
+    );
+    assert!(
+        lowest_fee.drain(&both.with_target(capped)).is_none(),
+        "the cap drops the change of both"
+    );
+
+    let mut exhaustive_cs = CoinSelector::new(&candidates, capped);
+    let exhaustive = common::exhaustive_search(&mut exhaustive_cs, &mut Changeless(lowest_fee));
+    let mut bnb_cs = CoinSelector::new(&candidates, capped);
+    let bnb = bnb_cs.run_bnb(Changeless(lowest_fee), 1_000);
+    assert_eq!(bnb.is_ok(), exhaustive.is_some());
+    assert!(
+        exhaustive.is_none(),
+        "dropping change worth keeping is not a solution"
+    );
+}
