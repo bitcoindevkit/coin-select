@@ -17,6 +17,7 @@
 - Replace the internal `Cow<BTreeSet>`/`Cow<[usize]>` selection state with a `Bitset` and an `Arc`-shared candidate order, making the per-branch clones in branch-and-bound substantially cheaper (#46)
 - Fix compilation error when building with `--no-default-features` (#36)
 - **Breaking:** `LowestFee` takes a `min_change_value: u64`. Change below it is not created, and the excess goes to fee.
+- `LowestFee` rejects a selection whose change is worth keeping but would exceed `Target::max_weight`, instead of paying that change as fee. `CoinSelector::run_bnb` returns `NoBnbSolution::MaxWeightExceeded` if nothing else fits. This also makes `Changeless<LowestFee>` pruning sound under a cap.
 
 # 0.4.0
 
