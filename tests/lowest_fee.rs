@@ -160,9 +160,9 @@ proptest! {
         let params = common::StrategyParams { n_candidates, target_value, n_target_outputs, target_weight, replace, feerate, feerate_lt_diff, drain_weight, drain_spend_weight, drain_dust, n_drain_outputs, max_weight };
         let candidates = common::gen_candidates(params.n_candidates);
         let target = params.target();
-        let metric = params.lowest_fee_metric();
+        let mut metric = params.lowest_fee_metric();
 
-        let exact_possible = common::exact_selection_possible(&CoinSelector::new(&candidates, target));
+        let exact_possible = common::exact_selection_possible(&CoinSelector::new(&candidates, target), &mut metric);
 
         let mut cs = CoinSelector::new(&candidates, target);
         let bnb_found = common::bnb_search(&mut cs, metric, usize::MAX).is_ok();
@@ -263,6 +263,7 @@ fn does_not_create_change_below_spend_cost() {
         long_term_feerate: FeeRate::from_sat_per_vb(1.0),
         dust_relay_feerate: FeeRate::from_sat_per_vb(1.0),
         drain_weights,
+        min_change_value: 0,
     };
 
     let (score, _) = common::bnb_search(&mut cs, metric, 10).expect("finds solution");
@@ -331,6 +332,7 @@ fn zero_fee_tx() {
         long_term_feerate,
         dust_relay_feerate: FeeRate::from_sat_per_vb(1.0),
         drain_weights,
+        min_change_value: 0,
     };
     let (_score, _rounds) = common::bnb_search(&mut cs, metric, 1000).expect("must find solution");
 }
@@ -350,6 +352,7 @@ fn err_metric() -> LowestFee {
         long_term_feerate: FeeRate::from_sat_per_vb(1.0),
         dust_relay_feerate: FeeRate::from_sat_per_vb(1.0),
         drain_weights: DrainWeights::TR_KEYSPEND,
+        min_change_value: 0,
     }
 }
 
@@ -444,6 +447,7 @@ fn identical_candidates_are_excluded_together_when_interleaved() {
         long_term_feerate: FeeRate::from_sat_per_vb(10.0),
         dust_relay_feerate: FeeRate::from_sat_per_vb(1.0),
         drain_weights: DrainWeights::TR_KEYSPEND,
+        min_change_value: 0,
     };
     let rounds = CoinSelector::new(&candidates, target)
         .bnb_solutions(metric)
@@ -470,6 +474,7 @@ fn bound_does_not_panic_on_f32_rounding() {
         long_term_feerate: FeeRate::ZERO,
         dust_relay_feerate: FeeRate::ZERO,
         drain_weights: DrainWeights::TR_KEYSPEND,
+        min_change_value: 0,
     };
     let cs = CoinSelector::new(&candidates, target);
     let bound = metric.bound(&cs).expect("target is reachable");
@@ -501,6 +506,7 @@ fn bound_is_admissible_at_large_values() {
         long_term_feerate: FeeRate::from_sat_per_vb(10.0),
         dust_relay_feerate: FeeRate::ZERO,
         drain_weights: DrainWeights::TR_KEYSPEND,
+        min_change_value: 0,
     };
     let mut cs = CoinSelector::new(&candidates, target);
     cs.select(0);
@@ -532,6 +538,7 @@ fn score_tells_apart_fees_above_2_pow_24() {
         long_term_feerate: FeeRate::ZERO,
         dust_relay_feerate: FeeRate::from_sat_per_vb(1.0),
         drain_weights: DrainWeights::TR_KEYSPEND,
+        min_change_value: 0,
     };
     let candidates = [
         Candidate::new_tr_keyspend(1_000 + fee),
@@ -542,4 +549,157 @@ fn score_tells_apart_fees_above_2_pow_24() {
     let mut dear = CoinSelector::new(&candidates, target);
     dear.select(1);
     assert!(metric.score(&cheap) < metric.score(&dear));
+}
+
+/// Change below `min_change_value` goes to fee, so branch and bound must not pick a selection for
+/// its change when another selection keeps change at or above the minimum.
+#[test]
+fn does_not_create_change_below_min_change_value() {
+    let target = Target {
+        fee: TargetFee::from_feerate(FeeRate::from_sat_per_vb(2.0)),
+        outputs: TargetOutputs::fund_outputs([(172, 10_000)]),
+        max_weight: None,
+    };
+    let candidates = vec![
+        // Light: leaves about 20,000 sats of change.
+        Candidate {
+            value: 31_000,
+            weight: 230,
+            input_count: 1,
+        },
+        // Heavy: leaves change far above the minimum.
+        Candidate {
+            value: 1_000_000,
+            weight: 600,
+            input_count: 1,
+        },
+    ];
+    let metric = |min_change_value| LowestFee {
+        long_term_feerate: FeeRate::from_sat_per_vb(1.0),
+        dust_relay_feerate: FeeRate::from_sat_per_vb(3.0),
+        drain_weights: DrainWeights::TR_KEYSPEND,
+        min_change_value,
+    };
+
+    // With no minimum, the light candidate with change is cheapest.
+    let mut cs = CoinSelector::new(&candidates, target);
+    common::bnb_search(&mut cs, metric(0), 100).expect("finds solution");
+    assert!(cs.is_selected(0) && !cs.is_selected(1));
+
+    // With a 50,000 sat minimum, the light candidate's change would go to fee, so the heavy
+    // candidate wins and keeps its change.
+    let mut metric = metric(50_000);
+    let mut cs = CoinSelector::new(&candidates, target);
+    common::bnb_search(&mut cs, metric, 100).expect("finds solution");
+    assert!(cs.is_selected(1) && !cs.is_selected(0));
+    assert!(metric.drain(&cs).is_some(), "change must be kept");
+}
+
+/// Value a lone candidate of `weight` needs for its change, after paying for the change output, to
+/// be `change`. Excess grows one for one with value, so probe once and shift.
+fn value_for_change(target: Target, weight: u64, drain_weights: DrainWeights, change: i64) -> u64 {
+    const PROBE: u64 = 1_000_000;
+    let probe = [Candidate {
+        value: PROBE,
+        weight,
+        input_count: 1,
+    }];
+    let mut cs = CoinSelector::new(&probe, target);
+    cs.select(0);
+    let excess = cs.excess(Drain {
+        weights: drain_weights,
+        value: 0,
+    });
+    (PROBE as i64 - excess + change) as u64
+}
+
+/// Change worth keeping that fits `max_weight` only by being dropped must not be paid as fee: the
+/// selection is rejected, and branch and bound reports that nothing fits.
+#[test]
+fn rejects_change_dropped_by_max_weight() {
+    let uncapped = Target {
+        fee: TargetFee::from_feerate(FeeRate::from_sat_per_vb(2.0)),
+        outputs: TargetOutputs::fund_outputs([(172, 10_000)]),
+        max_weight: None,
+    };
+    let candidates = [Candidate::new_tr_keyspend(1_000_000)];
+    let mut metric = LowestFee {
+        long_term_feerate: FeeRate::from_sat_per_vb(1.0),
+        dust_relay_feerate: FeeRate::from_sat_per_vb(3.0),
+        drain_weights: DrainWeights::TR_KEYSPEND,
+        min_change_value: 0,
+    };
+
+    let mut cs = CoinSelector::new(&candidates, uncapped);
+    cs.select(0);
+    assert!(metric.drain(&cs).is_some(), "change is worth keeping");
+
+    // Cap at the changeless weight: the tx fits, its change output does not.
+    let capped = Target {
+        max_weight: Some(cs.weight(DrainWeights::NONE)),
+        ..uncapped
+    };
+    let cs = cs.with_target(capped);
+    assert!(metric.drain(&cs).is_none(), "change never exceeds the cap");
+    assert_eq!(metric.score(&cs), None, "dropping the change is rejected");
+
+    let mut cs = CoinSelector::new(&candidates, capped);
+    assert!(matches!(
+        cs.run_bnb(metric, 100),
+        Err(NoBnbSolution::MaxWeightExceeded)
+    ));
+}
+
+/// Branch and bound must skip a selection that fits `max_weight` only by dropping change worth
+/// keeping, even when paying that change as fee would score lower than the alternative.
+#[test]
+fn keeps_searching_past_change_dropped_by_max_weight() {
+    let uncapped = Target {
+        fee: TargetFee::from_feerate(FeeRate::from_sat_per_vb(2.0)),
+        outputs: TargetOutputs::fund_outputs([(172, 10_000)]),
+        max_weight: None,
+    };
+    let drain_weights = DrainWeights::TR_KEYSPEND;
+    let mut metric = LowestFee {
+        long_term_feerate: FeeRate::from_sat_per_vb(1.0),
+        dust_relay_feerate: FeeRate::from_sat_per_vb(3.0),
+        drain_weights,
+        min_change_value: 5_000,
+    };
+    let candidates = [
+        // Light: leaves change just above `min_change_value`.
+        Candidate {
+            value: value_for_change(uncapped, 230, drain_weights, 5_010),
+            weight: 230,
+            input_count: 1,
+        },
+        // Heavy: leaves change just below it, so it is changeless.
+        Candidate {
+            value: value_for_change(uncapped, 380, drain_weights, 4_990),
+            weight: 380,
+            input_count: 1,
+        },
+    ];
+    let alone = |i: usize, target: Target| {
+        let mut cs = CoinSelector::new(&candidates, target);
+        cs.select(i);
+        cs
+    };
+    assert!(metric.drain(&alone(0, uncapped)).is_some());
+    assert!(metric.drain(&alone(1, uncapped)).is_none());
+
+    // Cap at the heavy candidate's changeless weight. The light one fits only without its change.
+    let capped = Target {
+        max_weight: Some(alone(1, uncapped).weight(DrainWeights::NONE)),
+        ..uncapped
+    };
+    assert!(alone(0, capped).is_within_max_weight(DrainWeights::NONE));
+    assert!(!alone(0, capped).is_within_max_weight(drain_weights));
+    // Paying the light candidate's change as fee would be the cheaper changeless tx.
+    assert!(alone(0, capped).fee(0) < alone(1, capped).fee(0));
+
+    let mut cs = CoinSelector::new(&candidates, capped);
+    let (_, drain) = cs.run_bnb(metric, 100).expect("the heavy candidate fits");
+    assert!(cs.is_selected(1) && !cs.is_selected(0));
+    assert!(drain.is_none());
 }

@@ -254,6 +254,7 @@ impl StrategyParams {
             long_term_feerate: self.long_term_feerate(),
             dust_relay_feerate: self.dust_relay_feerate(),
             drain_weights: self.drain_weights(),
+            min_change_value: self.drain_dust,
         }
     }
 }
@@ -372,14 +373,13 @@ where
 }
 
 /// Exact feasibility oracle: does *any* subset of the currently-unbanned candidates (added to the
-/// current selection) meet `target`, i.e. cover the value **and** stay within `max_weight`?
+/// current selection) score under `metric`? For `LowestFee` that means it covers the value, stays
+/// within `max_weight`, and doesn't fit only by dropping change worth keeping.
 ///
-/// Enumerates every subset via [`ExhaustiveIter`] and reuses the real
-/// [`CoinSelector::is_funded`] + [`CoinSelector::is_within_max_weight`], so it inherits the
-/// exact weight model and is independent of the BnB weight prune it audits. Exponential — small `n`
-/// only.
-pub fn exact_selection_possible(cs: &CoinSelector) -> bool {
-    let feasible = |s: &CoinSelector| s.is_funded() && s.is_within_max_weight(DrainWeights::NONE);
+/// Enumerates every subset via [`ExhaustiveIter`] and asks only the metric's `score`, so it is
+/// independent of the `bound` and weight prune it audits. Exponential, so small `n` only.
+pub fn exact_selection_possible<M: BnbMetric>(cs: &CoinSelector, metric: &mut M) -> bool {
+    let mut feasible = |s: &CoinSelector| metric.score(s).is_some();
     // the current selection itself (no additions) is a valid subset and isn't yielded by the iter
     feasible(cs)
         || ExhaustiveIter::new(cs)
@@ -513,7 +513,7 @@ pub fn compare_against_benchmarks<M: BnbMetric + Clone>(
         None => {
             // Full feasibility (value *and* max_weight) is needed here; `is_fundable`
             // only covers value, so use the exact exhaustive oracle to assert impossibility.
-            prop_assert!(!exact_selection_possible(&cs));
+            prop_assert!(!exact_selection_possible(&cs, &mut metric));
         }
     }
 

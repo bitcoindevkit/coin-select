@@ -13,8 +13,11 @@ use crate::{float::Ordf64, BnbMetric, CoinSelector, Drain, DrainWeights, FeeRate
 ///
 /// Unlike other metrics, `LowestFee` decides for itself whether a selection should have a change
 /// output: change is added whenever doing so lowers the long-term fee (i.e. the recovered excess
-/// outweighs the future cost of spending the change) and the resulting change value is above the
-/// dust threshold implied by `dust_relay_feerate`.
+/// outweighs the future cost of spending the change), the resulting change value is above the
+/// dust threshold implied by `dust_relay_feerate`, and it is at least `min_change_value`.
+///
+/// If change worth keeping would exceed `max_weight`, the selection is rejected instead of
+/// paying that change as fee.
 #[derive(Clone, Copy)]
 pub struct LowestFee {
     /// The estimated feerate needed to spend our change output later.
@@ -23,11 +26,14 @@ pub struct LowestFee {
     pub dust_relay_feerate: FeeRate,
     /// The weights of the change output that would be added.
     pub drain_weights: DrainWeights,
+    /// Change below this value is not created, and the excess goes to fee instead.
+    /// Use 0 for no minimum beyond the dust threshold.
+    pub min_change_value: u64,
 }
 
 impl LowestFee {
-    /// The value the change output should have, or `None` if this selection should be changeless.
-    fn drain_value(&self, cs: &CoinSelector<'_>) -> Option<u64> {
+    /// [`drain_value`](Self::drain_value) without the `max_weight` check.
+    fn uncapped_drain_value(&self, cs: &CoinSelector<'_>) -> Option<u64> {
         // The change output pays for its own weight, so the value we'd actually recover is the
         // excess remaining after accounting for that weight.
         let excess_with_drain_weight = cs.excess(Drain {
@@ -50,14 +56,24 @@ impl LowestFee {
             return None;
         }
 
-        // ...and only if the change output would not push the tx over `max_weight`. If it would,
-        // we refuse the drain and the excess goes to fee instead (a slightly conservative choice:
-        // it can refuse change even when a no-change tx of this selection would fit).
-        if !cs.is_within_max_weight(self.drain_weights) {
+        // ...and only if it is at least the caller's minimum.
+        if excess_with_drain_weight < self.min_change_value as i64 {
             return None;
         }
 
         Some(excess_with_drain_weight.unsigned_abs())
+    }
+
+    /// The value the change output should have, or `None` if this selection should be changeless.
+    ///
+    /// Change that would push the tx over `max_weight` is refused. [`score`](BnbMetric::score)
+    /// rejects such a selection, so it is never a branch-and-bound solution.
+    fn drain_value(&self, cs: &CoinSelector<'_>) -> Option<u64> {
+        let value = self.uncapped_drain_value(cs)?;
+        if !cs.is_within_max_weight(self.drain_weights) {
+            return None;
+        }
+        Some(value)
     }
 
     /// The long-term-fee score together with the drain it assumes. `None` iff the value target
@@ -106,6 +122,17 @@ impl BnbMetric for LowestFee {
         if !cs.is_within_max_weight(drain.weights) {
             return None;
         }
+
+        // Reject a selection that is changeless only because its change would bust the cap:
+        // scoring it would pay change worth keeping as fee. Rejecting only removes solutions, so
+        // `bound` stays a valid lower bound. The cap check goes first because it is cheap and
+        // always passes without a cap.
+        if drain.is_none()
+            && !cs.is_within_max_weight(self.drain_weights)
+            && self.uncapped_drain_value(cs).is_some()
+        {
+            return None;
+        }
         Some(score)
     }
 
@@ -137,9 +164,9 @@ impl BnbMetric for LowestFee {
             //     LTF_B - LTF_A = v + change_value - spend_fee
             //
             // Change is only added when it's worthwhile, i.e. `change_value > spend_fee` (see
-            // `drain_value`, where `change_value` is `excess_with_drain_weight` and `spend_fee` is
-            // `drain_spend_cost`). With `v >= 0` the difference is strictly positive: B always
-            // costs more.
+            // `uncapped_drain_value`, where `change_value` is `excess_with_drain_weight` and
+            // `spend_fee` is `drain_spend_cost`). With `v >= 0` the difference is strictly
+            // positive: B always costs more.
             if self.drain_value(cs).is_none() {
                 // But a descendant might *add* a change output that improves the metric. This
                 // happens when the current selection is changeless only because the change would be

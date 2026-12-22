@@ -84,6 +84,7 @@ fn bench_run_bnb_lowest_fee(c: &mut Criterion) {
                         long_term_feerate,
                         dust_relay_feerate: FeeRate::from_sat_per_vb(1.0),
                         drain_weights: DrainWeights::TR_KEYSPEND,
+                        min_change_value: 0,
                     };
                     let _ = sel.run_bnb(metric, black_box(100_000));
                     sel
