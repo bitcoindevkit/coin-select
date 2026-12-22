@@ -160,9 +160,9 @@ proptest! {
         let params = common::StrategyParams { n_candidates, target_value, n_target_outputs, target_weight, replace, feerate, feerate_lt_diff, drain_weight, drain_spend_weight, drain_dust, n_drain_outputs, max_weight };
         let candidates = common::gen_candidates(params.n_candidates);
         let target = params.target();
-        let metric = params.lowest_fee_metric();
+        let mut metric = params.lowest_fee_metric();
 
-        let exact_possible = common::exact_selection_possible(&CoinSelector::new(&candidates, target));
+        let exact_possible = common::exact_selection_possible(&CoinSelector::new(&candidates, target), &mut metric);
 
         let mut cs = CoinSelector::new(&candidates, target);
         let bnb_found = common::bnb_search(&mut cs, metric, usize::MAX).is_ok();
